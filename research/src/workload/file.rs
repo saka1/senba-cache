@@ -19,6 +19,34 @@ pub fn from_path(path: impl AsRef<Path>) -> io::Result<impl Iterator<Item = Key>
     }))
 }
 
+/// Twitter cache trace の op 列 (column 5, `get|gets|set|add|replace|cas|
+/// append|prepend|delete|incr|decr` 等) を 4 値に粗分類したもの。
+/// `twitter_csv_with_op_from_path` が emit する。
+///
+/// - `Get`: `get`, `gets`. cache lookup のみ、miss でも insert しない。
+/// - `Set`: `set`, `add`, `replace`, `cas`, `append`, `prepend`. cache に書き込む。
+/// - `Delete`: `delete`. cache から除去 (= invalidate)。
+/// - `Other`: 上記以外 (`incr`, `decr`, 不明文字列等)。bench harness 側で
+///   保守的に `Get` 相当 (lookup のみ) として扱う想定。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TraceOp {
+    Get,
+    Set,
+    Delete,
+    Other,
+}
+
+impl TraceOp {
+    fn parse(s: &str) -> Self {
+        match s {
+            "get" | "gets" => TraceOp::Get,
+            "set" | "add" | "replace" | "cas" | "append" | "prepend" => TraceOp::Set,
+            "delete" => TraceOp::Delete,
+            _ => TraceOp::Other,
+        }
+    }
+}
+
 /// Twitter cache trace (OSDI'20, Yang et al.) の CSV 1 本を
 /// `Iterator<Item = Key>` として返す。
 ///
@@ -51,6 +79,31 @@ pub fn twitter_csv_from_path(path: impl AsRef<Path>) -> io::Result<impl Iterator
         let mut h = DefaultHasher::new();
         key_str.hash(&mut h);
         h.finish()
+    }))
+}
+
+/// `twitter_csv_from_path` の op-honoring 版。各行から `(key, TraceOp)` を返す。
+/// `--op-mix trace-op` 専用。op 列 (column 5) を [`TraceOp`] に粗分類する。
+///
+/// - 列インデックスは Yang format (`time,key,ksize,vsize,client,op,ttl`) の `op` = col 5
+/// - op 文字列が壊れていれば `TraceOp::Other` に倒す (panic しない)
+/// - key の hash 化は `twitter_csv_from_path` と同じ作法 (`DefaultHasher`)
+pub fn twitter_csv_with_op_from_path(
+    path: impl AsRef<Path>,
+) -> io::Result<impl Iterator<Item = (Key, TraceOp)>> {
+    let file = File::open(path)?;
+    Ok(BufReader::new(file).lines().map(|line| {
+        let line = line.expect("io error reading trace line");
+        let mut cols = line.split(',');
+        let key_str = cols
+            .nth(1)
+            .expect("malformed Twitter CSV row: no key column");
+        // After `nth(1)` the iterator is positioned past col 1; nth(3) advances
+        // past ksize/vsize/client and yields col 5 (op).
+        let op_str = cols.nth(3).map(str::trim).unwrap_or("");
+        let mut h = DefaultHasher::new();
+        key_str.hash(&mut h);
+        (h.finish(), TraceOp::parse(op_str))
     }))
 }
 
@@ -156,4 +209,112 @@ pub fn arc_from_path(path: impl AsRef<Path>) -> io::Result<Box<dyn Iterator<Item
             .unwrap_or(1);
         start..(start + len)
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn key_hash(s: &str) -> u64 {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    /// `TraceOp::parse` の分類表が壊れないこと。op 列の文字列 → 4 値分類は
+    /// trace-op モード全体の意味論を支配するので、リファクタで黙って壊さない
+    /// ように pin する。
+    #[test]
+    fn trace_op_parse_buckets() {
+        assert_eq!(TraceOp::parse("get"), TraceOp::Get);
+        assert_eq!(TraceOp::parse("gets"), TraceOp::Get);
+        assert_eq!(TraceOp::parse("set"), TraceOp::Set);
+        assert_eq!(TraceOp::parse("add"), TraceOp::Set);
+        assert_eq!(TraceOp::parse("replace"), TraceOp::Set);
+        assert_eq!(TraceOp::parse("cas"), TraceOp::Set);
+        assert_eq!(TraceOp::parse("append"), TraceOp::Set);
+        assert_eq!(TraceOp::parse("prepend"), TraceOp::Set);
+        assert_eq!(TraceOp::parse("delete"), TraceOp::Delete);
+        // counter ops / unknown / empty all degrade to Other (caller treats
+        // as read-only, never insert).
+        assert_eq!(TraceOp::parse("incr"), TraceOp::Other);
+        assert_eq!(TraceOp::parse("decr"), TraceOp::Other);
+        assert_eq!(TraceOp::parse("unknown_op_v2"), TraceOp::Other);
+        assert_eq!(TraceOp::parse(""), TraceOp::Other);
+    }
+
+    /// Yang format CSV `time,key,ksize,vsize,client,op,ttl` の **col 5** から
+    /// op を正しく拾えること。列インデックスを `nth(1)` → `nth(3)` で進める実装が
+    /// ずれていないかの regression guard。
+    #[test]
+    fn twitter_csv_with_op_extracts_col5_op() {
+        let tmp = tempdir();
+        let path = tmp.join("yang_sample.csv");
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, "0,abc,3,8,client_a,get,0").unwrap();
+        writeln!(f, "1,xyz,3,12,client_b,set,300").unwrap();
+        writeln!(f, "2,abc,3,8,client_a,delete,0").unwrap();
+        writeln!(f, "3,wat,3,4,client_c,incr,0").unwrap();
+        drop(f);
+
+        let entries: Vec<(Key, TraceOp)> = twitter_csv_with_op_from_path(&path).unwrap().collect();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0], (key_hash("abc"), TraceOp::Get));
+        assert_eq!(entries[1], (key_hash("xyz"), TraceOp::Set));
+        assert_eq!(entries[2], (key_hash("abc"), TraceOp::Delete));
+        assert_eq!(entries[3], (key_hash("wat"), TraceOp::Other));
+    }
+
+    /// op 列が欠けている短い行も panic せず、`Other` に倒れること。
+    /// (実 trace では起きないが parser の頑健性として)
+    #[test]
+    fn twitter_csv_with_op_missing_op_column_is_other() {
+        let tmp = tempdir();
+        let path = tmp.join("yang_truncated.csv");
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, "0,abc,3,8").unwrap();
+        drop(f);
+
+        let entries: Vec<(Key, TraceOp)> = twitter_csv_with_op_from_path(&path).unwrap().collect();
+        assert_eq!(entries, vec![(key_hash("abc"), TraceOp::Other)]);
+    }
+
+    /// 共有 hash の sanity: pre-hash 版 (`twitter_csv_from_path`) と
+    /// op-honoring 版 (`twitter_csv_with_op_from_path`) は同じ key 文字列に対して
+    /// 同じ u64 を吐く。oracle / replay の cross-mode 一致のため。
+    #[test]
+    fn key_hash_matches_pre_hash_parser() {
+        let tmp = tempdir();
+        let path = tmp.join("yang_match.csv");
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, "0,my_key,3,8,client_a,get,0").unwrap();
+        drop(f);
+
+        let key_no_op: Key = twitter_csv_from_path(&path).unwrap().next().unwrap();
+        let (key_with_op, _): (Key, TraceOp) = twitter_csv_with_op_from_path(&path)
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_eq!(key_no_op, key_with_op);
+    }
+
+    /// `std::env::temp_dir()` の下に process+nanos で uniqueness を取った
+    /// 一時 dir を作る。`tempfile` crate を test-only dep に追加しないための
+    /// 自前ヘルパ。test 終了後の cleanup は OS 任せ (`/tmp` の typical lifecycle で
+    /// 問題にならない)。
+    fn tempdir() -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "senba-trace-op-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 }

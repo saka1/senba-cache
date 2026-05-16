@@ -68,6 +68,7 @@ use senba_research::experimental::sieve_r2h::ConcurrentSieveR2h;
 use senba_research::experimental::sieve_r3::ConcurrentSieveR3;
 use senba_research::workload::arc_preset;
 use senba_research::workload::file;
+use senba_research::workload::file::TraceOp;
 use senba_research::workload::zipf::ZipfGen;
 
 /// per-op Instant を取らずに chunk 平均を取る単位。
@@ -108,6 +109,9 @@ trait ConcCache<V>: Send + Sync + 'static {
     }
     fn get_hit(&self, key: &u64) -> bool;
     fn insert(&self, key: u64, value: V);
+    /// `--op-mix trace-op` の `delete` op 用。delete を持たない adapter は
+    /// default の no-op で skip させる (HR への影響は <1% で許容)。
+    fn invalidate(&self, _key: &u64) {}
 }
 
 // c8: `V: Copy` を要求する legacy variant。u64 専用。
@@ -316,6 +320,10 @@ where
     fn insert(&self, key: u64, value: V) {
         self.inner.insert(key, value);
     }
+    #[inline]
+    fn invalidate(&self, key: &u64) {
+        let _ = self.inner.remove(key);
+    }
 }
 
 impl<V, const S: usize, const B: u32> ConcCache<V> for ConcurrentSieveC15S<u64, V, S, B>
@@ -377,6 +385,10 @@ where
     fn insert(&self, key: u64, value: V) {
         moka::sync::Cache::insert(self, key, value);
     }
+    #[inline]
+    fn invalidate(&self, key: &u64) {
+        moka::sync::Cache::invalidate(self, key);
+    }
 }
 
 impl<V> ConcCache<V> for mini_moka::sync::Cache<u64, V, senba::Xxh3Build>
@@ -399,16 +411,25 @@ where
     fn insert(&self, key: u64, value: V) {
         mini_moka::sync::Cache::insert(self, key, value);
     }
+    #[inline]
+    fn invalidate(&self, key: &u64) {
+        mini_moka::sync::Cache::invalidate(self, key);
+    }
 }
 
 /// 操作ミックス。
 /// - `Gim`: 既存の get-if-miss-insert (= miss なら insert)。元の bench_concurrent と同じ。
 /// - `ReadHeavy`: 95% get / 5% insert。get と insert は別 Zipf draw を使う
 ///   (insert 側は seed をずらして cache の hot key 集合を直接押し込まない)。
+/// - `TraceOp`: Twitter-Yang cluster trace の op 列 (get|set|delete|...) を
+///   そのまま honor。Yang format (`--source twitter-yang`) でのみ使用可。
+///   get → get_hit のみ (miss でも insert しない)、set 系 → insert、
+///   delete → invalidate、それ以外 → 保守的に get_hit として処理。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpMix {
     Gim,
     ReadHeavy,
+    TraceOp,
 }
 
 impl OpMix {
@@ -416,6 +437,7 @@ impl OpMix {
         match self {
             OpMix::Gim => "gim",
             OpMix::ReadHeavy => "read-heavy",
+            OpMix::TraceOp => "trace-op",
         }
     }
 }
@@ -537,7 +559,8 @@ fn parse_args() -> Args {
                 op_mix = match v.as_str() {
                     "gim" => OpMix::Gim,
                     "read-heavy" => OpMix::ReadHeavy,
-                    other => panic!("--op-mix must be gim|read-heavy, got: {other}"),
+                    "trace-op" => OpMix::TraceOp,
+                    other => panic!("--op-mix must be gim|read-heavy|trace-op, got: {other}"),
                 };
             }
             "--value" => {
@@ -582,7 +605,7 @@ fn parse_args() -> Args {
             "-h" | "--help" => {
                 eprintln!(
                     "usage: bench_concurrent [--variant ...] [--shards N] [--ways N] [--partitions N] \
-                     [--op-mix gim|read-heavy] [--value u64|string] \
+                     [--op-mix gim|read-heavy|trace-op] [--value u64|string] \
                      [--source zipf|twitter|twitter-yang|arc] [--trace-file PATH] [--workload-param S] \
                      [--arc-preset NAME] \
                      --cap N --threads N --skew F --keys N --ops N --warmup N \
@@ -677,17 +700,38 @@ struct ThreadResult {
 /// 流すよりも、index 単位の単純な mod 判定 (= 5% insert) が overhead が小さい。
 const READ_HEAVY_INSERT_EVERY: usize = 20;
 
+/// load_trace の戻り。`keys` は全 source 共通、`ops` は
+/// `--op-mix trace-op` + `--source twitter-yang` 時のみ Some。
+///
+/// **lifetime 設計**: trace は per-process に 1 度だけ load して全 thread・全 trial で
+/// 共有する。process 寿命まで持つので `Arc<Vec<_>>` で参照カウントを払うより
+/// `Box::leak` で `&'static Vec<_>` にした方が意味論が正直 (= 「program 終了まで生きる」)
+/// で、per-thread `Arc::clone` の atomic bump も消える。leak は OS が process 終了時に
+/// 回収する 1 trace ぶんだけで蓄積しない (bench.yml は cell ごとに binary を再起動)。
+#[derive(Clone, Copy)]
+struct LoadedTrace {
+    keys: &'static Vec<u64>,
+    ops: Option<&'static Vec<TraceOp>>,
+}
+
 /// 1 op で `get` 用 / `insert` 用のキーを供給する per-thread feed。
 ///
 /// - `Zipf` は thread ごとに seed 違いの 2 つの `ZipfGen` を持ち、`get` 側 / `insert` 側で
 ///   独立 draw する (`read-heavy` で cache を hot 直撃しないため)。
-/// - `Trace` は **sliced replay**: thread t は `trace[start..end)` の独立 slice を循環
-///   再生する。`get` / `insert` 両方が同一 slice の循環ストリームを共有する (= 実
-///   trace ベースでは read-heavy の insert 側も同 workload 分布で構わない)。
+/// - `Trace` は **sliced replay**: thread t は `trace[start..end)` の独立 slice を
+///   循環再生する。`gim` は `pos_get` だけ、`read-heavy` は `pos_get` (95%) と
+///   `pos_ins` (5%) を独立に進める (cache の hot key 集合を insert で直接押さない
+///   ための分離)。
+/// - `TraceWithOps` は **`trace-op` 専用**: keys と ops を並走させるため
+///   `pos` 単一カーソルで両配列を indexing する。
+///
+/// `Trace` / `TraceWithOps` を分けた理由: `next_keyed_op` は ops 配列が必須なので、
+/// 型レベルで「ops が必ずある feed」を区別すると runtime guard (`expect`) が消え、
+/// build_feed が op-mix と feed variant の対応関係を一箇所で確定できる。
 ///
 /// `ZipfGen` の CDF テーブル (~680 B) が enum sizeof を支配するが、per-thread に 1 個
 /// 持つだけ (T<=32 で <= 22 KB) なので heap box 化せず stack inline で保持する。
-/// hot path (`next_get` / `next_ins`) は branch 1 段 + indexed access のみ。
+/// hot path (`next_get` / `next_ins` / `next_keyed_op`) は branch 1 段 + indexed access のみ。
 #[allow(clippy::large_enum_variant)]
 enum ThreadFeed {
     Zipf {
@@ -695,11 +739,18 @@ enum ThreadFeed {
         ins_gen: ZipfGen,
     },
     Trace {
-        trace: Arc<Vec<u64>>,
+        trace: &'static Vec<u64>,
         start: usize,
         end: usize,
         pos_get: usize,
         pos_ins: usize,
+    },
+    TraceWithOps {
+        trace: &'static Vec<u64>,
+        ops: &'static Vec<TraceOp>,
+        start: usize,
+        end: usize,
+        pos: usize,
     },
 }
 
@@ -719,6 +770,11 @@ impl ThreadFeed {
                 *pos_get += 1;
                 trace[idx]
             }
+            ThreadFeed::TraceWithOps { .. } => {
+                // Structurally unreachable: TraceWithOps is only constructed
+                // for OpMix::TraceOp, whose dispatch arm never calls next_get.
+                unreachable!("next_get on TraceWithOps; op-mix dispatch is wrong")
+            }
         }
     }
     #[inline]
@@ -736,11 +792,33 @@ impl ThreadFeed {
                 *pos_ins += 1;
                 trace[idx]
             }
+            ThreadFeed::TraceWithOps { .. } => {
+                unreachable!("next_ins on TraceWithOps; op-mix dispatch is wrong")
+            }
+        }
+    }
+    /// `--op-mix trace-op` 用。`(key, op)` を組にして返す。ops 配列が
+    /// **構築時に保証されている** `TraceWithOps` variant でのみ valid。
+    #[inline]
+    fn next_keyed_op(&mut self) -> (u64, TraceOp) {
+        match self {
+            ThreadFeed::TraceWithOps {
+                trace,
+                ops,
+                start,
+                end,
+                pos,
+            } => {
+                let idx = *start + (*pos % (*end - *start));
+                *pos += 1;
+                (trace[idx], ops[idx])
+            }
+            _ => unreachable!("next_keyed_op only valid for TraceWithOps"),
         }
     }
 }
 
-fn build_feed(tid: usize, args: &Args, trace: Option<&Arc<Vec<u64>>>) -> ThreadFeed {
+fn build_feed(tid: usize, args: &Args, trace: Option<LoadedTrace>) -> ThreadFeed {
     let seed = args.seed ^ (tid as u64);
     match args.source {
         Source::Zipf => ThreadFeed::Zipf {
@@ -748,10 +826,8 @@ fn build_feed(tid: usize, args: &Args, trace: Option<&Arc<Vec<u64>>>) -> ThreadF
             ins_gen: ZipfGen::new(args.skew, args.keys, seed ^ 0x00C0_FFEE_DEAD_BEEF_u64),
         },
         Source::Twitter | Source::TwitterYang | Source::Arc => {
-            let trace = trace
-                .expect("trace must be loaded for --source twitter|twitter-yang|arc")
-                .clone();
-            let n = trace.len();
+            let lt = trace.expect("trace must be loaded for --source twitter|twitter-yang|arc");
+            let n = lt.keys.len();
             let start = (tid * n) / args.threads;
             let end = ((tid + 1) * n) / args.threads;
             assert!(
@@ -759,20 +835,50 @@ fn build_feed(tid: usize, args: &Args, trace: Option<&Arc<Vec<u64>>>) -> ThreadF
                 "trace slice for tid={tid} is empty (trace len={n} threads={})",
                 args.threads
             );
-            ThreadFeed::Trace {
-                trace,
-                start,
-                end,
-                pos_get: 0,
-                pos_ins: 0,
+            match lt.ops {
+                Some(ops) => ThreadFeed::TraceWithOps {
+                    trace: lt.keys,
+                    ops,
+                    start,
+                    end,
+                    pos: 0,
+                },
+                None => ThreadFeed::Trace {
+                    trace: lt.keys,
+                    start,
+                    end,
+                    pos_get: 0,
+                    pos_ins: 0,
+                },
             }
         }
     }
 }
 
 /// Twitter / ARC trace を 1 度だけ memory に load する。Zipf では `None`。
-fn load_trace(args: &Args) -> Option<Arc<Vec<u64>>> {
+/// `--op-mix trace-op` (Yang format 限定) のときだけ op 列も一緒に読む。
+fn load_trace(args: &Args) -> Option<LoadedTrace> {
     let path = args.trace_file.as_deref()?;
+    if args.op_mix == OpMix::TraceOp {
+        assert!(
+            matches!(args.source, Source::TwitterYang),
+            "--op-mix trace-op requires --source twitter-yang (only Yang format carries an op column)"
+        );
+        let entries: Vec<(u64, TraceOp)> = file::twitter_csv_with_op_from_path(path)
+            .unwrap_or_else(|e| panic!("twitter-yang trace open failed ({path}): {e}"))
+            .collect();
+        assert!(!entries.is_empty(), "trace is empty: {path}");
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut ops = Vec::with_capacity(entries.len());
+        for (k, o) in entries {
+            keys.push(k);
+            ops.push(o);
+        }
+        return Some(LoadedTrace {
+            keys: Box::leak(Box::new(keys)),
+            ops: Some(Box::leak(Box::new(ops))),
+        });
+    }
     let trace: Vec<u64> = match args.source {
         Source::Zipf => return None,
         Source::Twitter => file::libcachesim_csv_from_path(path)
@@ -786,10 +892,13 @@ fn load_trace(args: &Args) -> Option<Arc<Vec<u64>>> {
             .collect(),
     };
     assert!(!trace.is_empty(), "trace is empty: {path}");
-    Some(Arc::new(trace))
+    Some(LoadedTrace {
+        keys: Box::leak(Box::new(trace)),
+        ops: None,
+    })
 }
 
-fn run_trial<V, C>(args: &Args, trace: Option<Arc<Vec<u64>>>) -> TrialResult
+fn run_trial<V, C>(args: &Args, trace: Option<LoadedTrace>) -> TrialResult
 where
     V: MakeValue,
     C: ConcCache<V>,
@@ -801,7 +910,7 @@ where
 /// run_trial の inner loop。cache 構築を caller に外出しすることで partitioned
 /// variant 等の non-uniform constructor (= `--partitions` 経由) も同じ harness で
 /// 叩けるようにする。
-fn run_trial_with<V, C>(cache: Arc<C>, args: &Args, trace: Option<Arc<Vec<u64>>>) -> TrialResult
+fn run_trial_with<V, C>(cache: Arc<C>, args: &Args, trace: Option<LoadedTrace>) -> TrialResult
 where
     V: MakeValue,
     C: ConcCache<V>,
@@ -816,12 +925,42 @@ where
         for tid in 0..args.threads {
             let cache = Arc::clone(&cache);
             let barrier = Arc::clone(&barrier);
-            let mut feed = build_feed(tid, args, trace.as_ref());
+            let mut feed = build_feed(tid, args, trace);
             handles.push(s.spawn(move || {
-                for _ in 0..warmup_per_thread {
-                    let k = feed.next_get();
-                    if !cache.get_hit(&k) {
-                        cache.insert(k, V::make(k));
+                // Warmup must dispatch on op_mix so each mode's cursor is
+                // advanced consistently with its measurement loop. Earlier
+                // this was hardcoded to gim semantics, which contaminated
+                // trace-op runs: the gim warmup walked `pos_get` and seeded
+                // the cache with every key in the prefix, then measurement
+                // restarted at `pos`=0 with real trace ops, double-touching
+                // the same prefix and inflating HR.
+                for i in 0..warmup_per_thread {
+                    match op_mix {
+                        OpMix::Gim => {
+                            let k = feed.next_get();
+                            if !cache.get_hit(&k) {
+                                cache.insert(k, V::make(k));
+                            }
+                        }
+                        OpMix::ReadHeavy => {
+                            if i.is_multiple_of(READ_HEAVY_INSERT_EVERY) {
+                                let k = feed.next_ins();
+                                cache.insert(k, V::make(k));
+                            } else {
+                                let k = feed.next_get();
+                                let _ = cache.get_hit(&k);
+                            }
+                        }
+                        OpMix::TraceOp => {
+                            let (k, op) = feed.next_keyed_op();
+                            match op {
+                                TraceOp::Get | TraceOp::Other => {
+                                    let _ = cache.get_hit(&k);
+                                }
+                                TraceOp::Set => cache.insert(k, V::make(k)),
+                                TraceOp::Delete => cache.invalidate(&k),
+                            }
+                        }
                     }
                 }
                 barrier.wait();
@@ -849,6 +988,26 @@ where
                                 let k = feed.next_get();
                                 if cache.get_hit(&k) {
                                     hits += 1;
+                                }
+                            }
+                        }
+                        OpMix::TraceOp => {
+                            // Honor the trace's per-op semantics: get-only
+                            // lookups don't insert on miss (cache populated
+                            // by explicit `set` ops); `delete` invalidates;
+                            // unknown ops degrade to a read.
+                            let (k, op) = feed.next_keyed_op();
+                            match op {
+                                TraceOp::Get | TraceOp::Other => {
+                                    if cache.get_hit(&k) {
+                                        hits += 1;
+                                    }
+                                }
+                                TraceOp::Set => {
+                                    cache.insert(k, V::make(k));
+                                }
+                                TraceOp::Delete => {
+                                    cache.invalidate(&k);
                                 }
                             }
                         }
@@ -1014,43 +1173,42 @@ fn main() {
     for variant in &args.variants {
         for trial in 0..args.trials {
             let r = match (variant.as_str(), args.value_kind) {
-                ("c8", ValueKind::U64) => run_c8(&args, trace.clone()),
+                ("c8", ValueKind::U64) => run_c8(&args, trace),
                 ("c8", ValueKind::String) => {
                     unreachable!("parse_args rejects c8 + --value string")
                 }
                 ("c9", ValueKind::U64) => {
-                    run_trial::<u64, ConcurrentSieveC9<u64, u64>>(&args, trace.clone())
+                    run_trial::<u64, ConcurrentSieveC9<u64, u64>>(&args, trace)
                 }
                 ("c9", ValueKind::String) => {
-                    run_trial::<String, ConcurrentSieveC9<u64, String>>(&args, trace.clone())
+                    run_trial::<String, ConcurrentSieveC9<u64, String>>(&args, trace)
                 }
-                ("moka", ValueKind::U64) => run_trial::<
-                    u64,
-                    moka::sync::Cache<u64, u64, senba::Xxh3Build>,
-                >(&args, trace.clone()),
+                ("moka", ValueKind::U64) => {
+                    run_trial::<u64, moka::sync::Cache<u64, u64, senba::Xxh3Build>>(&args, trace)
+                }
                 ("moka", ValueKind::String) => run_trial::<
                     String,
                     moka::sync::Cache<u64, String, senba::Xxh3Build>,
-                >(&args, trace.clone()),
+                >(&args, trace),
                 ("mini_moka", ValueKind::U64) => run_trial::<
                     u64,
                     mini_moka::sync::Cache<u64, u64, senba::Xxh3Build>,
-                >(&args, trace.clone()),
+                >(&args, trace),
                 ("mini_moka", ValueKind::String) => run_trial::<
                     String,
                     mini_moka::sync::Cache<u64, String, senba::Xxh3Build>,
-                >(&args, trace.clone()),
-                ("c14s", v) => run_c14s(&args, v, trace.clone()),
-                ("c16s", v) => run_c16s(&args, v, trace.clone()),
-                ("c17s", v) => run_c17s(&args, v, trace.clone()),
-                ("c18s", v) => run_c18s(&args, v, trace.clone()),
-                ("c15s_16", v) => run_c15s::<4>(&args, v, trace.clone()),
-                ("c15s_8", v) => run_c15s::<3>(&args, v, trace.clone()),
-                ("c15s_4", v) => run_c15s::<2>(&args, v, trace.clone()),
-                ("r1", v) => run_r1(&args, v, trace.clone()),
-                ("r2h", v) => run_r2h(&args, v, trace.clone()),
-                ("r3", v) => run_r3(&args, v, trace.clone()),
-                ("senba_concurrent", v) => run_senba_concurrent(&args, v, trace.clone()),
+                >(&args, trace),
+                ("c14s", v) => run_c14s(&args, v, trace),
+                ("c16s", v) => run_c16s(&args, v, trace),
+                ("c17s", v) => run_c17s(&args, v, trace),
+                ("c18s", v) => run_c18s(&args, v, trace),
+                ("c15s_16", v) => run_c15s::<4>(&args, v, trace),
+                ("c15s_8", v) => run_c15s::<3>(&args, v, trace),
+                ("c15s_4", v) => run_c15s::<2>(&args, v, trace),
+                ("r1", v) => run_r1(&args, v, trace),
+                ("r2h", v) => run_r2h(&args, v, trace),
+                ("r3", v) => run_r3(&args, v, trace),
+                ("senba_concurrent", v) => run_senba_concurrent(&args, v, trace),
                 (other, _) => panic!("unknown variant: {other}"),
             };
             emit(variant, trial, &args, &r);
@@ -1059,7 +1217,7 @@ fn main() {
 }
 
 /// 実行時 `--shards` 値を c8 の const generic に dispatch する。
-fn run_c8(args: &Args, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_c8(args: &Args, trace: Option<LoadedTrace>) -> TrialResult {
     match args.shards {
         8 => run_trial::<u64, ConcurrentSieveCache<u64, u64, 8>>(args, trace),
         16 => run_trial::<u64, ConcurrentSieveCache<u64, u64, 16>>(args, trace),
@@ -1072,7 +1230,7 @@ fn run_c8(args: &Args, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
     }
 }
 
-fn run_c14s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_c14s(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     assert_eq!(args.shards, 64, "c14s requires --shards 64");
     match v {
         ValueKind::U64 => run_trial::<u64, ConcurrentSieveC14S<u64, u64, 64>>(args, trace),
@@ -1080,7 +1238,7 @@ fn run_c14s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialRes
     }
 }
 
-fn run_c16s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_c16s(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     assert_eq!(args.shards, 64, "c16s requires --shards 64");
     match v {
         ValueKind::U64 => run_trial::<u64, ConcurrentSieveC16S<u64, u64, 64>>(args, trace),
@@ -1088,7 +1246,7 @@ fn run_c16s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialRes
     }
 }
 
-fn run_c17s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_c17s(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     // SHARDS は const generic で arm を展開。cap-axis sweep で
     // shards = next_pow2(cap/64) (= senba::Cache auto-shard 同等) を harness 側で渡す。
     // 範囲外の SHARDS で呼ばれた場合は明確に panic させる (silent fallback はしない)。
@@ -1123,7 +1281,7 @@ fn run_c17s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialRes
     }
 }
 
-fn run_c18s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_c18s(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     assert_eq!(args.shards, 64, "c18s requires --shards 64");
     match v {
         ValueKind::U64 => run_trial::<u64, ConcurrentSieveC18S<u64, u64, 64>>(args, trace),
@@ -1133,7 +1291,7 @@ fn run_c18s(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialRes
 
 /// r3: RwLock-based concurrent variant。c17s と同じ shard-count axis を持つので
 /// arm_c17s と同形の macro dispatch、`--shards` で SHARDS を選ぶ。
-fn run_r3(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_r3(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     macro_rules! arm_r3 {
         ($s:literal) => {
             match v {
@@ -1168,7 +1326,7 @@ fn run_r3(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResul
 fn run_c15s<const SAMPLE_BITS: u32>(
     args: &Args,
     v: ValueKind,
-    trace: Option<Arc<Vec<u64>>>,
+    trace: Option<LoadedTrace>,
 ) -> TrialResult {
     assert_eq!(args.shards, 64, "c15s_* requires --shards 64");
     match v {
@@ -1185,7 +1343,7 @@ fn run_c15s<const SAMPLE_BITS: u32>(
 /// 経由で constructor に伝わる。c17s と同様に `--shards` で SHARDS を選び、
 /// `next_pow2(cap/64)` を harness 側で渡す前提。`ways <= shards` の制約は
 /// constructor 側で assert される。
-fn run_r1(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_r1(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     macro_rules! arm_r1 {
         ($s:literal) => {
             match v {
@@ -1217,7 +1375,7 @@ fn run_r1(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResul
 
 /// r2h: r1 の hash-routed control。dispatch 構造は r1 と完全に同型 (SHARDS 軸 +
 /// `--ways`)。差分は `R2hWrapper` の routing rule のみ。
-fn run_r2h(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_r2h(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     macro_rules! arm_r2h {
         ($s:literal) => {
             match v {
@@ -1252,7 +1410,7 @@ fn run_r2h(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResu
 /// publishable `Cache::new` auto-shard heuristic picks
 /// `next_pow2(cap/8)`; an explicit `--shards N` overrides it via
 /// `Cache::with_shards`.
-fn run_senba_concurrent(args: &Args, v: ValueKind, trace: Option<Arc<Vec<u64>>>) -> TrialResult {
+fn run_senba_concurrent(args: &Args, v: ValueKind, trace: Option<LoadedTrace>) -> TrialResult {
     match v {
         ValueKind::U64 => run_trial::<u64, SenbaConcurrentWrapper<u64>>(args, trace),
         ValueKind::String => run_trial::<String, SenbaConcurrentWrapper<String>>(args, trace),

@@ -1,0 +1,268 @@
+# senba_concurrent vs moka multi-thread full-sweep on AWS c8i.8xlarge.
+#
+# Provisions a c8i.8xlarge (Granite Rapids, 32 vCPU / 16 physical cores —
+# T=16 lands one thread per physical core, no SMT sibling contention), builds
+# `bench_concurrent` with `senba/concurrent,external-traces`, and runs four
+# phases: Zipf synth, libcachesim CSVs, Twitter-Yang clusters, ARC paper
+# presets (mokabench's 22 traces). Region / spot / cluster name are handled
+# by run.sh.
+#
+# Trace data sourcing:
+# - `external/mokabench` (provides ARC P*/S*/DS1/... .lis.zst): cloned in
+#   setup at the pinned SHA, with the cache-trace nested submodule.
+# - `external/NSDI24-SIEVE` (provides libCacheSim/data/{twitter_cluster52,
+#   trace}.csv): cloned in setup at the pinned SHA.
+# - `external/twitter-cache-trace/cluster{006,016,018,019,034}`: not in any
+#   public git repo (the upstream Twitter dataset is multi-TB on CMU PDL /
+#   SNIA mirrors). Uploaded via `file_mounts` from the local checkout.
+
+resources:
+  infra: aws
+  instance_type: c8i.8xlarge
+  disk_size: 32
+
+workdir: ../../..
+
+file_mounts:
+  # Local clusters (~251 MB total) → remote $HOME. The run block reads them
+  # from this path; the in-tree `external/` location is .skyignored.
+  ~/twitter-cache-trace: ../../../external/twitter-cache-trace
+
+setup: |
+  set -euxo pipefail
+  sudo apt-get update -y
+  sudo apt-get install -y --no-install-recommends \
+    build-essential pkg-config curl util-linux ca-certificates git
+  if ! command -v cargo >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain stable --profile minimal
+  fi
+  source "$HOME/.cargo/env"
+
+  # /external is excluded by .skyignore; clone the two submodules we need
+  # directly at the SHAs pinned in the repo's .gitmodules ↔ index. mokabench
+  # carries a nested submodule (moka-rs/cache-trace) for the ARC .lis.zst
+  # files, so init recursively after checkout.
+  mkdir -p external
+  if [ ! -f external/mokabench/cache-trace/arc/P1.lis.zst ]; then
+    rm -rf external/mokabench
+    git clone https://github.com/moka-rs/mokabench.git external/mokabench
+    git -C external/mokabench checkout a0d61f64d007057a72b328c5d17cafc27c2905a1
+    git -C external/mokabench submodule update --init --recursive
+  fi
+  if [ ! -f external/NSDI24-SIEVE/libCacheSim/data/twitter_cluster52.csv ]; then
+    rm -rf external/NSDI24-SIEVE
+    git clone https://github.com/cacheMon/NSDI24-SIEVE.git external/NSDI24-SIEVE
+    git -C external/NSDI24-SIEVE checkout 0861f8261c37b8286a70449a1defb5a4749c72d2
+  fi
+
+  cargo build --release -p senba-research \
+    --bin bench_concurrent --features "senba/concurrent,external-traces"
+
+run: |
+  set -euo pipefail
+  source "$HOME/.cargo/env"
+
+  BIN="./target/release/bench_concurrent"
+  OUT="$HOME/results.csv"
+  LOG="$HOME/crashes.log"
+  TOPO="$HOME/cpu-topology.txt"
+  TWITTER_DIR="$HOME/twitter-cache-trace"
+
+  # CPU topology snapshot: T=16 must land 1:1 on the 16 physical cores
+  # (vCPU 0..15 = cores 0..15, vCPU 16..31 = SMT siblings). Verify post-run.
+  lscpu -e > "$TOPO"
+  cat "$TOPO"
+
+  VARIANTS="senba_concurrent moka"
+  TRIALS=3
+  T_LIST="1 4 8 16"
+  # Zipf is fully synthetic so both mixes are legitimate workload axes. ARC
+  # trace replay pins to `gim` (matches mokabench's default `GetOrInsert`
+  # protocol, 1 op per trace line). libCacheSim CSV traces also pin to `gim`
+  # because their format has no op annotation. Twitter-Yang cluster traces
+  # add `trace-op` which honors the per-line op column (get/set/delete/...)
+  # — the only `read-heavy`-style stress that does not violate the source
+  # trace's semantics.
+  ZIPF_MIX_LIST="gim read-heavy"
+  LIBCACHESIM_MIX_LIST="gim"
+  TWITTER_YANG_MIX_LIST="gim trace-op"
+  ARC_MIX_LIST="gim"
+  VALUE_LIST="u64 string"
+  SHARDS=512                       # cap/8 sweet spot for cap=4096
+  ZIPF_SKEW_LIST="0.8 1.0 1.4"
+  ZIPF_CAP_LIST="4096"
+  ZIPF_KEYS=100000
+
+  HEADER="variant,trial,ways,partitions,source,workload_param,op_mix,value,skew,keys,threads,cap,shards,ops,total_elapsed_ns,aggregate_mops,hit_ratio,p50_chunk_ns,p99_chunk_ns,thread_throughput_cv"
+  echo "$HEADER" > "$OUT"
+  : > "$LOG"
+
+  scale_ops() {
+    local cap="$1"; local ops=$((cap * 4))
+    [ "$ops" -lt 2000000 ] && ops=2000000
+    [ "$ops" -gt 16000000 ] && ops=16000000
+    echo "$ops"
+  }
+  scale_warmup() {
+    local cap="$1"; local w="$cap"
+    [ "$w" -lt 200000 ] && w=200000
+    [ "$w" -gt 4000000 ] && w=4000000
+    echo "$w"
+  }
+  next_pow2() {
+    local n="$1"; local p=4
+    while [ "$p" -lt "$n" ]; do p=$(( p * 2 )); done
+    echo "$p"
+  }
+  # Per-preset shard count: target next_pow2(cap/8) (auto-shard sweet spot),
+  # floored by next_pow2(cap/64) (6-bit ID limit), capped at the dispatch
+  # macro's upper bound (131072).
+  arc_shards_for_cap() {
+    local cap="$1"
+    local target=$(( cap / 8 )); [ "$target" -lt 1 ] && target=1
+    local floor=$(( (cap + 63) / 64 ))
+    local picked floor_p
+    picked=$(next_pow2 "$target")
+    floor_p=$(next_pow2 "$floor")
+    [ "$picked" -lt "$floor_p" ] && picked="$floor_p"
+    [ "$picked" -gt 131072 ] && picked=131072
+    echo "$picked"
+  }
+  run_cell() {
+    local label="$1"; shift
+    echo "[$(date +%H:%M:%S)] $label" >&2
+    local tmp; tmp=$(mktemp)
+    if "$BIN" "$@" > "$tmp" 2>&1; then
+      tail -n +2 "$tmp" | grep -E "^[a-z0-9_]+," >> "$OUT" || true
+    else
+      local rc=$?
+      echo "[$(date +%H:%M:%S)] FAILED (rc=$rc): $label" >> "$LOG"
+      tail -20 "$tmp" >> "$LOG"
+      echo "---" >> "$LOG"
+      tail -n +2 "$tmp" | grep -E "^[a-z0-9_]+," >> "$OUT" || true
+    fi
+    rm -f "$tmp"
+  }
+
+  # ---- Phase A: synthetic Zipf -------------------------------------------
+  echo "[$(date +%H:%M:%S)] phase: zipf" >&2
+  for cap in $ZIPF_CAP_LIST; do
+    ops=$(scale_ops "$cap"); warmup=$(scale_warmup "$cap")
+    for value in $VALUE_LIST; do
+      for variant in $VARIANTS; do
+        for threads in $T_LIST; do
+          ops_t=$(( ops / threads * threads ))
+          warmup_t=$(( warmup / threads * threads ))
+          [ "$warmup_t" -lt "$threads" ] && warmup_t="$threads"
+          for skew in $ZIPF_SKEW_LIST; do
+            for op_mix in $ZIPF_MIX_LIST; do
+              run_cell "zipf $variant T=$threads skew=$skew mix=$op_mix V=$value cap=$cap" \
+                --variant "$variant" \
+                --shards "$SHARDS" --cap "$cap" --ops "$ops_t" --warmup "$warmup_t" \
+                --trials "$TRIALS" --seed 42 \
+                --threads "$threads" --skew "$skew" --keys "$ZIPF_KEYS" \
+                --op-mix "$op_mix" --value "$value" --ways 1 --partitions 1 \
+                --source zipf
+            done
+          done
+        done
+      done
+    done
+  done
+
+  # ---- Phase B: NSDI24-libcachesim CSV traces ----------------------------
+  echo "[$(date +%H:%M:%S)] phase: libcachesim" >&2
+  for entry in \
+    "external/NSDI24-SIEVE/libCacheSim/data/twitter_cluster52.csv:twitter_cluster52" \
+    "external/NSDI24-SIEVE/libCacheSim/data/trace.csv:trace"; do
+    trace_file="${entry%%:*}"
+    label_name="${entry##*:}"
+    [ -f "$trace_file" ] || { echo "skip $label_name (not found)" >&2; continue; }
+    for cap in 4096; do
+      ops=$(scale_ops "$cap"); warmup=$(scale_warmup "$cap")
+      for value in $VALUE_LIST; do
+        for variant in $VARIANTS; do
+          for threads in $T_LIST; do
+            ops_t=$(( ops / threads * threads ))
+            warmup_t=$(( warmup / threads * threads ))
+            [ "$warmup_t" -lt "$threads" ] && warmup_t="$threads"
+            for op_mix in $LIBCACHESIM_MIX_LIST; do
+              run_cell "libcachesim/$label_name $variant T=$threads mix=$op_mix V=$value" \
+                --variant "$variant" \
+                --shards "$SHARDS" --cap "$cap" --ops "$ops_t" --warmup "$warmup_t" \
+                --trials "$TRIALS" --seed 42 \
+                --threads "$threads" --skew 1.0 --keys "$ZIPF_KEYS" \
+                --op-mix "$op_mix" --value "$value" --ways 1 --partitions 1 \
+                --source twitter-yang --trace-file "$trace_file" --workload-param "$label_name"
+            done
+          done
+        done
+      done
+    done
+  done
+
+  # ---- Phase C: Twitter-Yang OSDI'20 clusters ----------------------------
+  echo "[$(date +%H:%M:%S)] phase: twitter" >&2
+  for c in 006 016 018 019 034; do
+    trace_file="$TWITTER_DIR/cluster$c"
+    [ -f "$trace_file" ] || { echo "skip cluster$c (not found)" >&2; continue; }
+    for cap in 4096; do
+      ops=$(scale_ops "$cap"); warmup=$(scale_warmup "$cap")
+      for value in $VALUE_LIST; do
+        for variant in $VARIANTS; do
+          for threads in $T_LIST; do
+            ops_t=$(( ops / threads * threads ))
+            warmup_t=$(( warmup / threads * threads ))
+            [ "$warmup_t" -lt "$threads" ] && warmup_t="$threads"
+            for op_mix in $TWITTER_YANG_MIX_LIST; do
+              run_cell "twitter/cluster$c $variant T=$threads mix=$op_mix V=$value" \
+                --variant "$variant" \
+                --shards "$SHARDS" --cap "$cap" --ops "$ops_t" --warmup "$warmup_t" \
+                --trials "$TRIALS" --seed 42 \
+                --threads "$threads" --skew 1.0 --keys "$ZIPF_KEYS" \
+                --op-mix "$op_mix" --value "$value" --ways 1 --partitions 1 \
+                --source twitter-yang --trace-file "$trace_file" --workload-param "cluster$c"
+            done
+          done
+        done
+      done
+    done
+  done
+
+  # ---- Phase D: ARC paper presets (mokabench, 22 traces) -----------------
+  echo "[$(date +%H:%M:%S)] phase: arc" >&2
+  for entry in \
+    "ConCat:200000"  "DS1:1000000"  "MergeP:400000"  "MergeS:400000"  "OLTP:1000" \
+    "P1:20000"  "P2:20000"  "P3:20000"  "P4:20000"  "P5:20000" \
+    "P6:20000"  "P7:20000"  "P8:20000"  "P9:20000"  "P10:20000" \
+    "P11:20000"  "P12:20000"  "P13:20000"  "P14:20000" \
+    "S1:160000"  "S2:160000"  "S3:160000"; do
+    name="${entry%%:*}"
+    cap="${entry##*:}"
+    ops=$(scale_ops "$cap"); warmup=$(scale_warmup "$cap")
+    shards_arc=$(arc_shards_for_cap "$cap")
+    for value in $VALUE_LIST; do
+      for variant in $VARIANTS; do
+        for threads in $T_LIST; do
+          ops_t=$(( ops / threads * threads ))
+          warmup_t=$(( warmup / threads * threads ))
+          [ "$warmup_t" -lt "$threads" ] && warmup_t="$threads"
+          for op_mix in $ARC_MIX_LIST; do
+            run_cell "arc/$name $variant T=$threads mix=$op_mix V=$value cap=$cap shards=$shards_arc" \
+              --variant "$variant" \
+              --shards "$shards_arc" --cap "$cap" --ops "$ops_t" --warmup "$warmup_t" \
+              --trials "$TRIALS" --seed 42 \
+              --threads "$threads" --skew 1.0 --keys "$ZIPF_KEYS" \
+              --op-mix "$op_mix" --value "$value" --ways 1 --partitions 1 \
+              --arc-preset "$name"
+          done
+        done
+      done
+    done
+  done
+
+  echo "[$(date +%H:%M:%S)] all phases complete: $(wc -l < "$OUT") rows in $OUT" >&2
+  if [ -s "$LOG" ]; then
+    echo "[$(date +%H:%M:%S)] crashes recorded: $LOG" >&2
+  fi
