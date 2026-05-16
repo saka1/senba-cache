@@ -15,19 +15,9 @@ NSDI'24 paper: https://yazhuozhang.com/assets/publication/nsdi24-sieve.pdf — t
 | `senba` | `./` | yes (crates.io) | Library surface: `Cache`, `Drain`, `Stats`, `SlotSize` (`Slot16/32/64`), `hash::Xxh3Build` |
 | `senba-research` | `research/` | `publish = false` | Experimental variants, Zipf + trace replay, `bin/bench*` drivers, oracle tests, micro-bench |
 
-The `senba` package's crates.io payload is allowlisted in `Cargo.toml`'s `package.include` — necessary because the package directory is the workspace root, so without an explicit list `research/` / `external/` / `docs/` would all be pulled in. `senba::Cache` implements `senba_research::CacheImpl` via the orphan rule (the trait is local to `senba-research`), letting cross-variant drivers and the oracle test treat the library `Cache` and the experimental variants symmetrically.
+`senba` is the workspace root, so its crates.io payload is allowlisted via `Cargo.toml`'s `package.include` (otherwise `research/` / `external/` / `docs/` would be pulled in). `senba::Cache` implements `senba_research::CacheImpl` via the orphan rule, letting drivers and the oracle test treat the library `Cache` and experimental variants symmetrically.
 
-## Commands
-
-```bash
-cargo check  -p senba                  # publishable surface only — fast inner loop
-cargo test   -p senba
-cargo clippy -p senba -- -D warnings
-
-cargo test   --workspace               # full surface; required before commit
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt    --all
-```
+## External-traces gating
 
 Oracle tests in `research/tests/oracle.rs` (`*_matches_orig_on_bundled_zipf`) read traces from the `external/NSDI24-SIEVE` submodule and are gated behind the default-off `external-traces` feature on `senba-research`, so `cargo test --workspace` works without submodule init. To run them: `cargo test -p senba-research --features external-traces`. Gate any new test that reads files under `external/` the same way (`#[cfg(feature = "external-traces")]` on the test fn and on any imports that become unused without the feature).
 
@@ -51,15 +41,7 @@ Skipping is fine for changes that demonstrably cannot reach the compiled hot pat
 
 ### Concurrent perf-gate (`research/benches/sieve_concurrent_perf.rs`)
 
-Companion to the single-thread gate; runs when **`src/concurrent/**` changes in ways that could plausibly reach the `senba::concurrent::Cache` hot path** (writer paths in `shard.rs`, the public `cache.rs` surface). Four cells: `V ∈ {u64, String}` × `threads ∈ {4, 16}` at `cap=4096, shards=512, skew ∈ {1.0, 1.4}`.
-
-```bash
-cargo bench -p senba-research --bench sieve_concurrent_perf -- --save-baseline before
-# apply change
-cargo bench -p senba-research --bench sieve_concurrent_perf -- --baseline before
-```
-
-Same **>5% regression on any cell = commit-blocker** rule as the single-thread gate. Same skip rules apply (doc / test / clippy fixes don't touch the compiled hot path).
+Companion gate for `src/concurrent/**` changes reaching the `senba::concurrent::Cache` hot path (writer paths in `shard.rs`, the public `cache.rs` surface). Same `--save-baseline before` / `--baseline before` workflow and same >5% commit-blocker / skip rules as the single-thread gate. Cell matrix in the bench file header.
 
 ## Plot / analysis scripts (Python)
 
@@ -78,25 +60,16 @@ uv run --project scripts python scripts/<name>.py
 
 ### `senba` (publishable)
 
-`Cargo.toml`'s `package.include` allowlists the crates.io payload to:
-
-- `src/lib.rs` — public types (`Cache`, `Drain`, `Stats`, `SlotSize`, `Slot16/32/64`) + sibling-module re-exports
-- `src/shard/` — per-shard SIEVE state machine, SIMD `find`, evict / insert / remove (split into `mod` / `scan` / `state` / `lookup`)
-- `src/iter.rs` — `Iter` / `IterMut` / `Keys` / `Values` / `Drain`
-- `src/slot.rs` — `SlotSize` sealed trait
-- `src/stats.rs` — `Stats`
-- `src/hash.rs` — `Xxh3Build` (default `H` on `Cache`)
-- `src/tests/` — unit tests, split by topic
-- `research/benches/sieve_cache_perf.rs` — perf-gate (lives in `senba-research` but the contract it gates is `senba::Cache`)
+Crates.io payload is allowlisted in `Cargo.toml`'s `package.include` (read it for the exact file list). One non-obvious entry: `research/benches/sieve_cache_perf.rs` lives in `senba-research` but is the perf-gate for the `senba::Cache` contract.
 
 ### `senba-research` (non-publishable)
 
-- `research/src/experimental/` — SIEVE variants and oracle. Naming series: `sieve_v0..v3` (linked-list → array trials), `sieve_j3..j8` (Map 廃止 → set-associative → tag u16 → final j8), `sieve_c8` / `c14s` / `c16s` (concurrent line), plus `sieve_orig`. Each module exposes the v0-style API (`new`, `len`, `capacity`, `contains_key`, `get(&mut)`, `insert -> Option<(K,V)>`).
+- `research/src/experimental/` — SIEVE variants and oracle. Naming series: `sieve_v0..v3` (linked-list → array trials), `sieve_j3..j8` (Map 廃止 → set-associative → tag u16 → final j8), `sieve_c8` / `c14s` / `c16s` (concurrent line), plus `sieve_orig`. Each variant conforms to the `CacheImpl` trait (a.k.a. the v0-style API — see `sieve_v0` for the canonical shape).
 - `research/src/experimental/mod.rs` defines `pub trait CacheImpl<K, V>`. The `impl CacheImpl for senba::Cache` adapter lives in `research/src/lib.rs` (orphan-rule bridge).
 - `research/src/experimental/sieve_orig.rs` — **faithful port of the NSDI'24 author reference** (`external/NSDI24-SIEVE/.../Sieve.c`), in safe Rust via an arena. **Treat as spec / oracle**: every variant must match `sieve_orig`'s hit/miss + eviction sequence on every trace. Cross-checks: `tests/oracle_cache_match.rs` (for `senba::Cache`), `tests/oracle.rs` (across experimental variants).
 - `research/src/workload/` — Zipf + trace replay (used by perf-gate, micro-bench, oracle tests).
 - `research/src/bin/bench.rs`, `bench_concurrent.rs` — research drivers comparing `senba::Cache`, the experimental variants, `mini-moka`, and `moka`. `mini-moka` / `moka` / `parking_lot` / `rand` / `rand_distr` deps live on `senba-research`, not on `senba`.
-- `research/src/bin/bench_vtune.rs`, `bench_vtune_concurrent.rs` — self-contained Windows / VTune profiling drivers (senba internals only, no third-party caches). Intel ITT API (`ittapi`) brackets the measurement window automatically; cross-buildable to MSVC ABI via `cargo xwin`. Build steps and rationale live in each file's module docstring.
+- `research/src/bin/bench_vtune*.rs` — self-contained Windows / VTune profiling drivers (senba internals only). Build steps, ITT bracketing, and `cargo xwin` notes live in each file's module docstring.
 - `docs/reports/` — experiment write-ups (see "Documenting results" below). The code is the artifact; the reports are the conclusions.
 
 ## Documenting results
