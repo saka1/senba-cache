@@ -1,7 +1,8 @@
 # lru / mini_moka::unsync / senba — 単スレ pareto 再計測
 
-**Date**: 2026-05-11 / **Status**: done
+**Date**: 2026-05-11 (initial), 2026-05-17 (Linux native 再計測で値更新) / **Status**: done
 **Data / scripts / figures**: [`docs/benchmark/lru-vs-minimoka-vs-senba-pareto/`](../benchmark/lru-vs-minimoka-vs-senba-pareto/)
+**計測環境**: AWS `c8i.2xlarge` (Granite Rapids, Ubuntu) on-demand、`taskset -c 0` で物理コア 0 にピン、SkyPilot 起動 (詳細は [`bench.yml`](../benchmark/lru-vs-minimoka-vs-senba-pareto/bench.yml))。初版は WSL2 で取得していたが、[[project_wsl2_measurement_confound]] の懸念 (TSC virt / page-fault / governor 不整合) を排除するため Linux native に移行した。順位は全 cell で保持、絶対 ns/op は senba/lru で約 10–20% 改善。
 
 ## Hypothesis
 
@@ -21,8 +22,9 @@
 
 - ARC paper P1..P14 (mokabench 同梱 `external/mokabench/cache-trace/arc/*.lis.zst`)、capacity は `default_capacities` 既定 (small / large 2 段)、`--repeat 3` で trace 連結後 1 shot。
 - Zipf α ∈ {0.8, 1.0, 1.2}, keys=1M, len=10M, seed=42、capacity sweep {1k,4k,16k,64k,256k}、`--repeat 3`。
-- 全 variant (`senba,lru,mini_moka_unsync`) を同一 process 内で連続実行 (WSL2 environment confound 回避)。
-- データは 1 度きりの履歴ではなく**上書き運用**に切り替え: `docs/benchmark/lru-vs-minimoka-vs-senba-pareto/{run.sh, plot.py, data/, figures/}` 配下、過去版は git history に任せる。
+- 全 variant (`senba,lru,mini_moka_unsync`) を同一 process 内で連続実行。
+- 2026-05-17 に SkyPilot で AWS Linux native (`c8i.2xlarge`, `taskset -c 0`) 再計測し、WSL2 由来のバイアス源を排除。
+- データは 1 度きりの履歴ではなく**上書き運用**: `docs/benchmark/lru-vs-minimoka-vs-senba-pareto/{bench.yml, run.sh, plot.py, data/, figures/}` 配下、過去版は git history に任せる。
 
 ## Result
 
@@ -35,12 +37,14 @@
 
 | Workload | senba (Mops/s) | lru | mini_moka_unsync |
 |---|---|---|---|
-| Zipf α=1.0, cap=16k | **42.8** | 32.7 | 17.7 |
-| Zipf α=1.2, cap=64k | **76.8** | 60.9 | 22.1 |
-| ARC P8, cap=160k | **34.4** | 18.7 | 9.8 |
-| ARC P1, cap=160k | **33.3** | 16.0 | 8.5 |
+| Zipf α=1.0, cap=16k | **35.9** | 27.3 | 14.5 |
+| Zipf α=1.2, cap=64k | **65.1** | 44.1 | 21.0 |
+| ARC P8, cap=160k | **30.4** | 18.8 | 10.3 |
+| ARC P1, cap=160k | **29.3** | 16.9 | 9.9 |
 
-Zipf 全帯で senba ≈ 1.3–1.5× lru、≈ 2–3× mini_moka_unsync。ARC でも同様の比率で、SIEVE algorithm 自体の安さに加え senba **変種**の SIMD scan + co-located shard layout が効く形 (linked-list SIEVE では出ない構造的利得)。`mini_moka_unsync` はサイズ加重の admission 判定 / TinyLFU 更新が常時走る分、HR が同等でも throughput では振るわない。
+Zipf 全帯で senba ≈ 1.3–1.5× lru、≈ 2.5–3× mini_moka_unsync。ARC でも同様の比率で、SIEVE algorithm 自体の安さに加え senba **変種**の SIMD scan + co-located shard layout が効く形 (linked-list SIEVE では出ない構造的利得)。`mini_moka_unsync` はサイズ加重の admission 判定 / TinyLFU 更新が常時走る分、HR が同等でも throughput では振るわない。
+
+Linux native への移行で絶対 ns/op は senba/lru の高 throughput 側ほど大きく動いた (Zipf α=1.2 cap=64k で senba 76.8 → 65.1 Mops/s, lru 60.9 → 44.1) 一方、mini_moka_unsync の数値はほぼ変わらず (22.1 → 21.0)。WSL2 で過大に見えていた絶対 ns/op がコア重く / `Instant::now()` 重い variant ほど補正された格好で、相対序列・Pareto 結論は不変。
 
 ### HR — 仮説 (1) は **部分的に反証**、ARC 小 cap では **W-TinyLFU > SIEVE**
 

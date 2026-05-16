@@ -1,43 +1,48 @@
 #!/usr/bin/env bash
-# 単スレ pareto: lru-rs (LRU) vs mini_moka::unsync (W-TinyLFU) vs senba::Cache (SIEVE)。
-# このスクリプトを repo root から実行すると `data/arc.csv` と `data/zipf.csv` を上書きする。
-# 履歴は git に任せる方針 (再現コマンドの単一 source-of-truth はここ)。
+# Launches the lru-vs-minimoka-vs-senba Pareto benchmark on AWS via SkyPilot,
+# fetches arc.csv + zipf.csv + cpu-topology.txt into ./data/, regenerates
+# figures/ via plot.py, and tears the cluster down.
+#
+# Environment overrides:
+#   REGION    AWS region (default: us-west-2)
+#   USE_SPOT  set to "1" to use spot instead of on-demand (default: on-demand;
+#             ARC P1..P14 + Zipf sweep is a multi-hour run, so a spot
+#             preemption mid-sweep would waste the whole job)
+#   CLUSTER   SkyPilot cluster name (default: senba-pareto-bench)
+
 set -euo pipefail
+cd "$(dirname "$0")"
 
-cd "$(git rev-parse --show-toplevel)"
-HERE="docs/benchmark/lru-vs-minimoka-vs-senba-pareto"
-DATA="$HERE/data"
-mkdir -p "$DATA"
+REGION="${REGION:-us-west-2}"
+USE_SPOT="${USE_SPOT:-0}"
+CLUSTER="${CLUSTER:-senba-pareto-bench}"
 
-# release build (external-traces feature で ARC zst trace を読めるようにする)。
-cargo build --release -p senba-research --bin bench --features external-traces
+mkdir -p data
 
-VARIANTS="senba,lru,mini_moka_unsync"
-REPEAT=3
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+SKY=(uv run --project "$REPO_ROOT/scripts" sky)
 
-# --- ARC paper trace P1..P14 (mokabench 同梱、cap は default_capacities 既定) ---
-ARC_OUT="$DATA/arc.csv"
-echo "preset,variant,source,skew,keys,len,capacity,elapsed_ns,hits,misses,evictions" > "$ARC_OUT"
-for p in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14; do
-  echo "[$(date +%H:%M:%S)] ARC preset=$p" >&2
-  ./target/release/bench --source arc --arc-preset "$p" \
-    --variant "$VARIANTS" --repeat "$REPEAT" \
-    | tail -n +2 | sed "s/^/$p,/" >> "$ARC_OUT"
-done
+cleanup() {
+  "${SKY[@]}" down --yes "$CLUSTER" || true
+}
+trap cleanup EXIT
 
-# --- Zipf 合成 (α∈{0.8,1.0,1.2}, keys=1e6, len=1e7, seed=42) ---
-ZIPF_OUT="$DATA/zipf.csv"
-echo "skew,variant,source,bench_skew,keys,len,capacity,elapsed_ns,hits,misses,evictions" > "$ZIPF_OUT"
-for skew in 0.8 1.0 1.2; do
-  echo "[$(date +%H:%M:%S)] Zipf skew=$skew" >&2
-  ./target/release/bench --source zipf --skew "$skew" \
-    --keys 1000000 --len 10000000 --seed 42 \
-    --capacity 1024,4096,16384,65536,262144 \
-    --variant "$VARIANTS" --repeat "$REPEAT" \
-    | tail -n +2 | sed "s/^/$skew,/" >> "$ZIPF_OUT"
-done
+spot_args=()
+if [ "$USE_SPOT" = "1" ]; then
+  spot_args=(--use-spot)
+fi
 
-echo "[$(date +%H:%M:%S)] data refreshed: $ARC_OUT, $ZIPF_OUT" >&2
+"${SKY[@]}" launch -c "$CLUSTER" bench.yml \
+  --infra "aws/$REGION" \
+  "${spot_args[@]}" \
+  --idle-minutes-to-autostop 30 \
+  --yes
 
-# --- 図の再生成 ---
-uv run --project scripts python "$HERE/plot.py"
+rsync -Pavz "$CLUSTER":~/arc.csv data/arc.csv
+rsync -Pavz "$CLUSTER":~/zipf.csv data/zipf.csv
+rsync -Pavz "$CLUSTER":~/cpu-topology.txt data/cpu-topology.txt
+
+echo "wrote $(wc -l < data/arc.csv) lines to data/arc.csv"
+echo "wrote $(wc -l < data/zipf.csv) lines to data/zipf.csv"
+
+uv run --project "$REPO_ROOT/scripts" python plot.py

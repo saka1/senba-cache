@@ -1,0 +1,80 @@
+# lru-vs-minimoka-vs-senba single-thread Pareto benchmark.
+#
+# Provisions a c8i.2xlarge on AWS (Granite Rapids), builds the `bench` binary
+# with the `external-traces` feature, fetches the mokabench submodule via a
+# direct `git clone` (the repo's .skyignore drops /external from the workdir),
+# and runs the ARC P1..P14 trace replay + Zipf sweep pinned to cpu 0.
+# Region / spot / cluster name are handled by run.sh.
+
+resources:
+  infra: aws
+  instance_type: c8i.2xlarge
+  disk_size: 32
+
+workdir: ../../..
+
+setup: |
+  set -euxo pipefail
+  sudo apt-get update -y
+  sudo apt-get install -y --no-install-recommends \
+    build-essential pkg-config curl util-linux ca-certificates git
+  if ! command -v cargo >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain stable --profile minimal
+  fi
+  source "$HOME/.cargo/env"
+
+  # /external is excluded by .skyignore, so the mokabench submodule never
+  # reaches the remote workdir. Clone it directly at the pinned SHA that
+  # `git ls-tree HEAD external/mokabench` records on main. mokabench's
+  # `cache-trace/` directory is itself a nested submodule (moka-rs/cache-trace)
+  # that holds the .lis.zst trace files, so init recursively after checkout.
+  if [ ! -f external/mokabench/cache-trace/arc/P1.lis.zst ]; then
+    mkdir -p external
+    rm -rf external/mokabench
+    git clone https://github.com/moka-rs/mokabench.git external/mokabench
+    git -C external/mokabench checkout a0d61f64d007057a72b328c5d17cafc27c2905a1
+    git -C external/mokabench submodule update --init --recursive
+  fi
+
+  cargo build --release -p senba-research \
+    --bin bench --features external-traces
+
+run: |
+  set -euxo pipefail
+  source "$HOME/.cargo/env"
+
+  bin="./target/release/bench"
+  arc_out="$HOME/arc.csv"
+  zipf_out="$HOME/zipf.csv"
+
+  # Record CPU topology so the taskset pin can be verified post-run.
+  lscpu -e > "$HOME/cpu-topology.txt"
+  cat "$HOME/cpu-topology.txt"
+
+  variants="senba,lru,mini_moka_unsync"
+  repeat=3
+
+  # ARC P1..P14: capacities come from the bench's default_capacities preset.
+  echo "preset,variant,source,skew,keys,len,capacity,elapsed_ns,hits,misses,evictions" > "$arc_out"
+  for p in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14; do
+    echo "[$(date +%H:%M:%S)] ARC preset=$p" >&2
+    taskset -c 0 "$bin" \
+      --source arc --arc-preset "$p" \
+      --variant "$variants" --repeat "$repeat" \
+      | tail -n +2 | sed "s/^/$p,/" >> "$arc_out"
+  done
+
+  # Zipf synth: α ∈ {0.8, 1.0, 1.2}, capacity sweep {1k,4k,16k,64k,256k}.
+  echo "skew,variant,source,bench_skew,keys,len,capacity,elapsed_ns,hits,misses,evictions" > "$zipf_out"
+  for skew in 0.8 1.0 1.2; do
+    echo "[$(date +%H:%M:%S)] Zipf skew=$skew" >&2
+    taskset -c 0 "$bin" \
+      --source zipf --skew "$skew" \
+      --keys 1000000 --len 10000000 --seed 42 \
+      --capacity 1024,4096,16384,65536,262144 \
+      --variant "$variants" --repeat "$repeat" \
+      | tail -n +2 | sed "s/^/$skew,/" >> "$zipf_out"
+  done
+
+  wc -l "$arc_out" "$zipf_out"
