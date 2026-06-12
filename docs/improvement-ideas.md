@@ -309,6 +309,8 @@ Count-Min Sketch で hot top-K を検出、別の lock-free read-only replica ta
 
 「c18s が示した『single-shard read は c17s で天井』ならば、次の天井は write/Mutex 側にある」 (c18s-results §9.2) — ζ/writer batching 系を ROI 上位とする。
 
+**2026-06-12 追記**: 上表の優先順位は `2026-06-12-concurrent-perf-improvement-proposals.md` で再評価を提案済み。第 5 案 **c20s (stable-slot + side order-list、Path C shift 全廃)** が ζ/batching の動機 (長 CS) を源流除去するため、ζ/batching は c20s の gate 結果待ちに格下げ。設計は `2026-06-12-c20s-stable-slot-order-list-design.md` 参照。
+
 ### D.8 G5 open questions
 
 - α-1 (c17s) の `version` 増分は `AcqRel` (CAS odd 化 / store even-back) で実装済だが、Loom / formal concurrency 検証は未実施 (c17s-results §7 scope 外)
